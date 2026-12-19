@@ -97,10 +97,10 @@ export function SettingsScreen(props: PluginSurfaceProps & { supported: boolean 
         Follow-up suggestions
       </Text>
       <Text style={{ color: props.theme.colors.foreground }}>
-        Settings apply to {props.host.label}. When enabled, open agent chats can make extra calls to
-        a small model using this host's saved Codex login. Each completed turn is attempted once,
-        with at most eight recent text messages (12,000 characters). No tools or automatic
-        submission.
+        Settings apply to {props.host.label}. Claude and Codex use native suggestions when supported
+        by Paseo Max. Predictions may use extra quota. Other providers and older hosts use the small
+        model below with up to eight recent messages (12,000 characters) and this host's Codex
+        login. Nothing is sent automatically.
       </Text>
       {!props.supported && (
         <Text style={{ color: props.theme.colors.foreground }}>

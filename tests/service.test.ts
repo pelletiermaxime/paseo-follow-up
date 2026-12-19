@@ -19,6 +19,84 @@ function setup(
   return { service, generate, ...api() };
 }
 describe("daemon demand and completion coordination", () => {
+  it.each(["claude", "codex"])(
+    "shares native %s predictions without reading history or generating again",
+    async (provider) => {
+      const release = vi.fn();
+      let offer!: (turnId: string, text: string) => void;
+      const watch = vi.fn((_id: string, receive: typeof offer) => {
+        offer = receive;
+        return release;
+      });
+      const generate = vi.fn(async () => "Fallback");
+      const service = new FollowUpService(generate, Date.now, watch);
+      services.push(service);
+      service.setEnabled(true);
+      const { paseo, refetch } = api(agent({ provider }));
+      await service.demand("agent-1", "a", paseo);
+      await service.demand("agent-1", "b", paseo);
+      expect(watch).toHaveBeenCalledOnce();
+      if (provider === "claude") offer("turn-1", "Run tests");
+      service.completed("agent-1", "turn-1", paseo, "workspace-1", provider);
+      await flush();
+      if (provider === "codex") {
+        offer("old", "stale");
+        expect((await service.demand("agent-1", "a", paseo)).status).toBe("pending");
+        offer("turn-1", "Run tests");
+      }
+      expect(await service.demand("agent-1", "b", paseo)).toMatchObject({
+        status: "ready",
+        text: "Run tests",
+        turnId: "turn-1",
+      });
+      service.release("agent-1", "a");
+      expect(release).not.toHaveBeenCalled();
+      service.release("agent-1", "b");
+      expect(release).toHaveBeenCalledOnce();
+      offer("turn-1", "late");
+      expect((await service.demand("agent-1", "c", paseo)).status).toBe("none");
+      expect(refetch).not.toHaveBeenCalled();
+      expect(generate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not retry a suppressed prediction with the small model", async () => {
+    let now = 0;
+    const generate = vi.fn(async () => "Fallback");
+    const release = vi.fn();
+    const service = new FollowUpService(
+      generate,
+      () => now,
+      () => release,
+    );
+    services.push(service);
+    service.setEnabled(true);
+    const { paseo, refetch } = api();
+    await service.demand("agent-1", "a", paseo);
+    service.completed("agent-1", "turn-1", paseo, "workspace-1", "codex");
+    await flush();
+    for (now = 9000; now <= 36000; now += 9000) {
+      const result = await service.demand("agent-1", "a", paseo);
+      expect(result.status).toBe(now < 36000 ? "pending" : "none");
+    }
+    expect(generate).not.toHaveBeenCalled();
+    expect(refetch).not.toHaveBeenCalled();
+    service.setEnabled(false);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the small model for other providers on a native host", async () => {
+    const generate = vi.fn(async () => "Fallback");
+    const service = new FollowUpService(generate, Date.now, () => () => {});
+    services.push(service);
+    service.setEnabled(true);
+    const { paseo } = api(agent({ provider: "opencode" }));
+    await service.demand("agent-1", "a", paseo);
+    service.completed("agent-1", "turn-1", paseo, "workspace-1", "opencode");
+    await flush();
+    expect(generate).toHaveBeenCalledOnce();
+    expect(await service.demand("agent-1", "a", paseo)).toMatchObject({ text: "Fallback" });
+  });
   it("cancels old selections without regenerating their turn and uses new settings for new replies", async () => {
     const pending = deferred<string>();
     const generate = vi

@@ -1,12 +1,15 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { demandRpc, deliveryRpc, followUpSettings, releaseRpc } from "./shared/contracts";
 import { generateSuggestion } from "./server/generate";
-import { FollowUpService } from "./server/service";
+import { FollowUpService, type WatchPromptSuggestions } from "./server/service";
 import { trace } from "./server/diagnostics";
 
 // Paseo eagerly copies bundle exports; a hoisted function keeps the default available.
 export default function contribute(server: PluginServerContext) {
-  const service = new FollowUpService(generateSuggestion);
+  const { watchPromptSuggestions } = server as PluginServerContext & {
+    watchPromptSuggestions?: WatchPromptSuggestions;
+  };
+  const service = new FollowUpService(generateSuggestion, Date.now, watchPromptSuggestions);
   const settings = server.registerSettings(followUpSettings);
   let settingsEpoch = 0;
   const readEpoch = settingsEpoch;
@@ -46,7 +49,13 @@ export default function contribute(server: PluginServerContext) {
         service.invalidate(event.agent.id);
         return;
       }
-      service.completed(event.agent.id, event.turnId, context.paseo, event.agent.workspaceId);
+      service.completed(
+        event.agent.id,
+        event.turnId,
+        context.paseo,
+        event.agent.workspaceId,
+        event.agent.provider,
+      );
     }),
   );
   for (const event of [

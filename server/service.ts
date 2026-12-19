@@ -10,7 +10,18 @@ import { eligible, type Message } from "./context";
 import { readContext } from "./history";
 import { trace } from "./diagnostics";
 
+export type WatchPromptSuggestions = (
+  agentId: string,
+  receive: (turnId: string, text: string) => void,
+) => () => void;
+
+type NativeWatch = {
+  release: () => void;
+  latest?: { turnId: string; text: string };
+};
+
 type Completion = {
+  native: boolean;
   turnId: string;
   workspaceId?: string;
   at: number;
@@ -18,6 +29,7 @@ type Completion = {
   state: Suggestion;
   controller?: AbortController;
   phase?: string;
+  nativeUserAt?: string;
 };
 type Lease = { agentId: string; expires: number };
 const empty = (status: Suggestion["status"] = "none"): Suggestion => ({
@@ -29,6 +41,7 @@ const empty = (status: Suggestion["status"] = "none"): Suggestion => ({
 const TTL_MS = 15 * 60_000;
 
 export class FollowUpService {
+  private watches = new Map<string, NativeWatch>();
   private completions = new Map<string, Completion>();
   private leases = new Map<string, Lease>();
   private queue: (() => Promise<void>)[] = [];
@@ -44,6 +57,7 @@ export class FollowUpService {
       settings: GenerationSettings,
     ) => Promise<string | null>,
     private readonly now = Date.now,
+    private readonly watch?: WatchPromptSuggestions,
   ) {
     this.timer = setInterval(() => this.sweep(), 3_000);
     this.timer.unref?.();
@@ -67,9 +81,17 @@ export class FollowUpService {
     if (!this.enabled) {
       for (const id of this.completions.keys()) this.invalidate(id);
       this.leases.clear();
+      for (const watch of this.watches.values()) watch.release();
+      this.watches.clear();
     }
   }
-  completed(agentId: string, turnId: string, paseo: PaseoApi, workspaceId?: string) {
+  completed(
+    agentId: string,
+    turnId: string,
+    paseo: PaseoApi,
+    workspaceId?: string,
+    provider?: string,
+  ) {
     if (this.disposed || !this.enabled) return;
     this.sweep();
     if (this.completions.get(agentId)?.turnId === turnId) return;
@@ -80,6 +102,7 @@ export class FollowUpService {
       this.completions.delete(oldest);
     }
     const completion: Completion = {
+      native: !!this.watch && (provider === "claude" || provider === "codex"),
       turnId,
       workspaceId,
       at: this.now(),
@@ -113,7 +136,11 @@ export class FollowUpService {
     if (this.leases.get(leaseId)?.agentId !== agentId) return;
     this.leases.delete(leaseId);
     trace("chat-demand-released", { agentId });
-    if (!this.hasDemand(agentId)) this.invalidate(agentId);
+    if (!this.hasDemand(agentId)) {
+      this.watches.get(agentId)?.release();
+      this.watches.delete(agentId);
+      this.invalidate(agentId);
+    }
   }
   private hasDemand(agentId: string) {
     return [...this.leases.values()].some(
@@ -136,10 +163,43 @@ export class FollowUpService {
     const previous = this.leases.get(leaseId);
     if (previous && previous.agentId !== agentId) this.release(previous.agentId, leaseId);
     this.leases.set(leaseId, { agentId, expires: this.now() + LEASE_MS });
+    if (this.watch && !this.watches.has(agentId)) {
+      // The provider can finish before the daemon delivers the turn-ended hook.
+      const watch: NativeWatch = {
+        release: this.watch(agentId, (turnId, raw) => {
+          const text = raw.trim();
+          if (
+            this.watches.get(agentId) !== watch ||
+            !this.hasDemand(agentId) ||
+            !text ||
+            text.length > 240 ||
+            /[\r\n]/.test(text)
+          )
+            return;
+          watch.latest = { turnId, text };
+        }),
+      };
+      this.watches.set(agentId, watch);
+    }
     if (!previous) trace("chat-demand-established", { agentId });
     const completion = this.completions.get(agentId);
     if (!completion) return empty();
     this.schedule(agentId, completion, paseo);
+    if (completion.nativeUserAt && completion.state.status === "pending") {
+      const watch = this.watches.get(agentId);
+      if (this.now() - completion.at > 35_000) {
+        this.invalidate(agentId, completion, "no-suggestion");
+      } else if (watch?.latest?.turnId === completion.turnId && this.valid(agentId, completion)) {
+        completion.state = {
+          status: "ready",
+          turnId: completion.turnId,
+          text: watch.latest.text,
+          lastUserMessageAt: completion.nativeUserAt,
+        };
+        watch.latest = undefined;
+        this.phase(agentId, completion, "ready");
+      }
+    }
     if (completion.state.status !== "ready") return completion.state;
     try {
       const latest = (await paseo.agents.ref(agentId).refresh())?.agent;
@@ -168,13 +228,13 @@ export class FollowUpService {
   private schedule(agentId: string, completion: Completion, paseo: PaseoApi) {
     if (completion.attempted || !this.hasDemand(agentId)) return;
     completion.attempted = true;
-    if (this.queue.length >= 16) {
+    if (!completion.native && this.queue.length >= 16) {
       completion.state = empty("unavailable");
       return;
     }
     completion.controller = new AbortController();
     completion.state = { ...empty("pending"), turnId: completion.turnId };
-    this.queue.push(async () => {
+    const prepare = async () => {
       try {
         if (!this.valid(agentId, completion)) return;
         const handle = paseo.agents.ref(agentId);
@@ -204,6 +264,11 @@ export class FollowUpService {
         if (!eligible(before)) {
           trace("ineligible-snapshot", snapshotDetails);
           this.invalidate(agentId, completion, "ineligible");
+          return;
+        }
+        if (completion.native) {
+          completion.nativeUserAt = before.lastUserMessageAt!;
+          this.phase(agentId, completion, "waiting-for-native");
           return;
         }
         this.phase(agentId, completion, "reading-context");
@@ -248,7 +313,13 @@ export class FollowUpService {
           this.phase(agentId, completion, "generation-unavailable");
         }
       }
-    });
+    };
+    // A prediction already in flight on the harness should not wait for a CLI process.
+    if (completion.native) {
+      void prepare();
+      return;
+    }
+    this.queue.push(prepare);
     void this.drain();
   }
   private async drain() {
